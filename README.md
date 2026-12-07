@@ -2,7 +2,7 @@
 
 ESP32-C3 firmware for an RC522 / MFRC522 reader over SPI, driven from a serial
 console. Read a card's UID, dump it, and write arbitrary bytes into MIFARE
-Classic blocks.
+Classic blocks or Ultralight/NTAG pages.
 
 Wire it first: **[WIRING.md](WIRING.md)**.
 
@@ -41,18 +41,23 @@ so: type command → present card → the action runs. **Remove the card before 
 next command** — the card stays ACTIVE, and a fresh presentation is what
 re-triggers the scan event.
 
-| Cmd | Meaning |
-|---|---|
-| *(just tap)* | print UID + card type |
-| `read <blk>` | authenticate, read block, print 16 bytes |
-| `write <blk> <32hex>` | authenticate, write 16 bytes, read back and verify |
-| `dump` | authenticate per sector, dump every block readable with the key |
-| `key <12hex>` | set the active Key A (default `FFFFFFFFFFFF`) |
-| `H` | help |
+| Cmd | Target | Meaning |
+|---|---|---|
+| *(just tap)* | any | print UID + card type |
+| `read <blk>` | Classic | authenticate, read 16-byte block |
+| `write <blk> <32hex>` | Classic | write 16-byte block (block 1+, not 0), verify |
+| `readp <page>` | UL/NTAG | read 4 pages (16 bytes) from `page` |
+| `writep <page> <8hex>` | UL/NTAG | write 4 bytes to one page (user pages ≥ 4) |
+| `dump` | any | dump every block / page |
+| `key <12hex>` | Classic | set the active Key A (default `FFFFFFFFFFFF`) |
+| `H` | — | help |
 
-Block map: MIFARE Classic 1K = 16 sectors × 4 blocks × 16 bytes. Block 0 is the
-UID/manufacturer block (read-only). Every 4th block (3, 7, 11, …) is the sector
-trailer holding the keys + access bits.
+Classic block map: MIFARE Classic 1K = 16 sectors × 4 blocks × 16 bytes.
+**Block 0 is the UID/manufacturer block — read-only; write block 1 and up.**
+Every 4th block (3, 7, 11, …) is the sector trailer holding keys + access bits.
+
+NTAG/Ultralight pages are 4 bytes; user memory starts at page 4 (pages 0–3 are
+UID, lock bits and the capability container — don't write them).
 
 ## Notes
 
@@ -60,6 +65,7 @@ trailer holding the keys + access bits.
   (`CONFIG_RC522_PREVENT_SECTOR_TRAILER_WRITE=y`) — writing the trailer can brick
   a sector. To allow it: `idf.py menuconfig` → RC522 → disable the protection.
   Data blocks write freely.
-- Cards with a non-default key need `key <12hex>` first.
-- `write` verifies by reading the block back; "verify MISMATCH" means the card
-  accepted the ACK but didn't store it (access bits / read-only).
+- Classic cards with a non-default per-sector key need `key <12hex>` first; a
+  sector that still says "auth fail" is genuinely locked with another key.
+- `write`/`writep` verify by reading back; "verify MISMATCH" means the card
+  acked but didn't store (access bits / locked / read-only).
