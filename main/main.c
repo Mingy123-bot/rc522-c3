@@ -61,7 +61,7 @@ static rc522_mifare_key_t g_key = {
 };
 
 /* A command waiting for a card. */
-typedef enum { CMD_NONE = 0, CMD_READ, CMD_WRITE, CMD_DUMP, CMD_READP, CMD_WRITEP } op_t;
+typedef enum { CMD_NONE = 0, CMD_READ, CMD_WRITE, CMD_DUMP, CMD_READP, CMD_WRITEP, CMD_SETUID } op_t;
 typedef struct
 {
     op_t op;
@@ -172,6 +172,37 @@ static void do_write(rc522_picc_t *p, uint8_t block, const uint8_t *data)
     }
 }
 
+/* Set the UID (block 0) on a "magic"/UID-writable clone card (gen2). Genuine
+ * NXP cards are OTP: block 0 write NAKs. BCC = XOR of the four UID bytes. */
+static void do_setuid(rc522_picc_t *p, const uint8_t *uid4)
+{
+    uint8_t b0[16] = { 0 };
+    memcpy(b0, uid4, 4);
+    b0[4] = uid4[0] ^ uid4[1] ^ uid4[2] ^ uid4[3];             /* BCC */
+    b0[5] = 0x08;                                              /* SAK: MIFARE 1K */
+    b0[6] = 0x04;
+    b0[7] = 0x00;                                              /* ATQA */
+    static const uint8_t mfg[8] = { 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69 };
+    memcpy(b0 + 8, mfg, 8);
+
+    printf("new block 0: ");
+    hexline(b0, sizeof(b0));
+
+    esp_err_t e = rc522_mifare_auth(scanner, p, 0, &g_key);
+    if (e != ESP_OK) { printf("auth fail (0x%x) - sector 0 key?\n", e); return; }
+
+    e = rc522_mifare_write(scanner, p, 0, b0);
+    if (e != ESP_OK) {
+        printf("write fail (0x%x) - not UID-writable (needs a magic/gen2 card, not genuine)\n", e);
+        return;
+    }
+    uint8_t rb[16];
+    if (rc522_mifare_read(scanner, p, 0, rb) == ESP_OK && memcmp(rb, b0, sizeof(b0)) == 0)
+        printf("UID set to %02x%02x%02x%02x (verified)\n", uid4[0], uid4[1], uid4[2], uid4[3]);
+    else
+        printf("wrote but verify mismatch - likely gen1a magic (needs backdoor) or OTP\n");
+}
+
 /* Classic: auth sector, read its blocks. Do NOT deauth between sectors:
  * re-auth after StopCrypto1 fails on these cards (the component's own
  * memory_dump example never deauths mid-dump). Deauth once, in the handler. */
@@ -280,6 +311,10 @@ static void on_picc_state_changed(void *arg, esp_event_base_t base, int32_t even
         if (is_classic(type)) do_write(p, c.block, c.data);
         else printf("not MIFARE Classic - use writep <page> <8hex>\n");
         break;
+    case CMD_SETUID:
+        if (is_classic(type)) do_setuid(p, c.data);
+        else printf("setuid needs a MIFARE Classic card\n");
+        break;
     case CMD_DUMP:
         if (is_classic(type)) dump_classic(p);
         else if (is_nxp(type)) dump_pages(p, type);
@@ -307,6 +342,7 @@ static const char HELP[] =
     "Classic:\n"
     "  read <blk>             read block (0-63 on 1K), 16 bytes\n"
     "  write <blk> <32hex>    write block (block 1+, not 0), verify\n"
+    "  setuid <8hex>          set UID (block 0) on a magic/gen2 card\n"
     "NTAG / Ultralight:\n"
     "  readp <page>           read 4 pages (16 bytes) from <page>\n"
     "  writep <page> <8hex>   write 4 bytes to one page (user pages >= 4)\n"
@@ -366,6 +402,12 @@ static void handle(char *line)
         }
         c.op = CMD_WRITE;
         c.block = (uint8_t)atoi(argv[1]);
+    }
+    else if (strcmp(argv[0], "setuid") == 0) {
+        if (!argv[1] || !parse_hex(argv[1], c.data, 4)) {
+            printf("usage: setuid <8hex>   e.g. setuid e54562f4\n"); fflush(stdout); return;
+        }
+        c.op = CMD_SETUID;
     }
     else if (strcmp(argv[0], "readp") == 0) {
         if (!argv[1] || !is_number(argv[1])) { printf("usage: readp <page>\n"); fflush(stdout); return; }

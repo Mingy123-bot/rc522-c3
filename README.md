@@ -46,6 +46,7 @@ re-triggers the scan event.
 | *(just tap)* | any | print UID + card type |
 | `read <blk>` | Classic | authenticate, read 16-byte block |
 | `write <blk> <32hex>` | Classic | write 16-byte block (block 1+, not 0), verify |
+| `setuid <8hex>` | Classic | set UID (block 0) on a magic/gen2 clone card |
 | `readp <page>` | UL/NTAG | read 4 pages (16 bytes) from `page` |
 | `writep <page> <8hex>` | UL/NTAG | write 4 bytes to one page (user pages ≥ 4) |
 | `dump` | any | dump every block / page |
@@ -69,3 +70,20 @@ UID, lock bits and the capability container — don't write them).
   sector that still says "auth fail" is genuinely locked with another key.
 - `write`/`writep` verify by reading back; "verify MISMATCH" means the card
   acked but didn't store (access bits / locked / read-only).
+
+## Cloning a card / changing the UID
+
+Only a **UID-writable "magic" clone card (gen2)** can take a new serial; a real
+MIFARE Classic's block 0 is OTP and the write NAKs. On a gen2 card:
+
+1. `dump` the **source** card, note blocks 1..63.
+2. Present the blank magic card, run `setuid e54562f4` (BCC is computed for you;
+   writes `e5 45 62 f4 36 08 04 00 62 63 64 65 66 67 68 69` to block 0),
+   then `write <blk> <32hex>` each data block from the dump.
+3. `dump` the clone to verify.
+
+If `setuid` reports "not UID-writable", the card is genuine or gen1a magic —
+gen1a needs a backdoor unlock this firmware doesn't do (use a Proxmark or a
+gen2/CUID card). Sector trailers are still protected by
+`CONFIG_RC522_PREVENT_SECTOR_TRAILER_WRITE`; for a clone whose keys differ from
+default you must also copy the trailers (disable that option).
