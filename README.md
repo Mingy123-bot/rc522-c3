@@ -1,7 +1,7 @@
 # rc522-c3
 
 ESP32-C3 firmware for an RC522 / MFRC522 reader over SPI, driven from a serial
-console. Read a card's UID, dump it, and write arbitrary bytes into MIFARE
+console or over BLE (phone app in `android/`). Read a card's UID, dump it, and write arbitrary bytes into MIFARE
 Classic blocks or Ultralight/NTAG pages.
 
 Wire it first: **[WIRING.md](WIRING.md)**.
@@ -20,6 +20,23 @@ The MFRC522 is a **13.56 MHz ISO/IEC 14443-A** reader/writer. That covers:
 It **cannot** do 125 kHz EM4100 fobs, NFC-B/F/V, FeliCa, peer-to-peer, or card
 emulation — it is a reader only. Note the antenna is small; range is ~1–3 cm.
 
+## BLE (phone app)
+
+The same commands work over Bluetooth LE: the firmware advertises as
+**`rc522-c3`** with the Nordic UART Service (no pairing needed).
+
+- RX `6e400002-…` — write ASCII commands, newline-terminated (`read 1\n`)
+- TX `6e400003-…` — notifications with the console output (short lines; the
+  firmware chunks to the negotiated ATT MTU)
+
+`android/` is a minimal Compose client: scan, connect, preset buttons, a
+command box and the output log. It is built by CI (`.github/workflows/android.yml`)
+— the APK is attached to the workflow run / release, sideload it.
+
+Anything that can talk NUS works too (nRF Connect, Serial Bluetooth Terminal).
+The link is open (no bonding): the USB console has no auth either, so BLE adds
+no new exposure beyond ~10 m range.
+
 ## Build
 
 ```bash
@@ -30,9 +47,14 @@ idf.py build
 idf.py -p /dev/ttyACM0 flash monitor         # C3 native USB = USB Serial/JTAG
 ```
 
+`python3 test/test_line_feed.c` is a host check of the BLE line reassembler:
+`gcc -Wall -Wextra -o /tmp/t test/test_line_feed.c && /tmp/t`.
+
 The RC522 driver is the `abobija/rc522` managed component (pulled by
 `idf.py reconfigure` into `managed_components/`, pinned by `dependencies.lock`).
 Console is USB Serial/JTAG at 115200 — `idf.py monitor` talks to it directly.
+NimBLE (BLE) is enabled in `sdkconfig.defaults`; the app image is ~570 KB and
+fits the default single-app partition with ~46% free.
 
 ## Commands
 

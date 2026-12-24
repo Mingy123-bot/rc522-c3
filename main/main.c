@@ -11,9 +11,12 @@
  *  fresh presentation to re-trigger the event.)
  *
  * Console: USB Serial/JTAG (the C3's native USB port), 115200. Type H.
+ * BLE: Nordic UART Service, device "rc522-c3" (see ble_link.c). Same commands,
+ * line-terminated, output arrives as notifications.
  * Wiring: see WIRING.md.
  */
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +29,22 @@
 #include "driver/rc522_spi.h"
 #include "picc/rc522_mifare.h"
 #include "picc/rc522_nxp.h"
+#include "ble_link.h"
+
+/* Output goes to the USB console and, if a phone is connected, over BLE. */
+static void out(const char *fmt, ...)
+{
+    char buf[768];
+    va_list ap;
+
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+    fputs(buf, stdout);
+    ble_link_emit(buf, (size_t)n);
+}
 
 /* ---- wiring (see WIRING.md) ------------------------------------------- */
 #define BUS_SCLK 4
@@ -72,8 +91,8 @@ typedef struct
 /* ---- hex helpers ------------------------------------------------------ */
 static void hexline(const uint8_t *b, int n)
 {
-    for (int i = 0; i < n; i++) printf("%02x ", b[i]);
-    printf("\n");
+    for (int i = 0; i < n; i++) out("%02x ", b[i]);
+    out("\n");
 }
 
 static int hexval(char c)
@@ -135,40 +154,40 @@ static rc522_picc_type_t refine_type(rc522_picc_t *p)
 /* ---- card operations (run inside the RC522 task's ACTIVE event) ------- */
 static void print_uid(const rc522_picc_t *p)
 {
-    for (uint8_t i = 0; i < p->uid.length; i++) printf("%02x", p->uid.value[i]);
+    for (uint8_t i = 0; i < p->uid.length; i++) out("%02x", p->uid.value[i]);
 }
 
 static void do_read(rc522_picc_t *p, uint8_t block)
 {
     uint8_t buf[RC522_MIFARE_BLOCK_SIZE];
     esp_err_t e = rc522_mifare_auth(scanner, p, block, &g_key);
-    if (e != ESP_OK) { printf("auth fail (0x%x)\n", e); return; }
+    if (e != ESP_OK) { out("auth fail (0x%x)\n", e); return; }
     e = rc522_mifare_read(scanner, p, block, buf);
-    if (e != ESP_OK) { printf("read fail (0x%x)\n", e); return; }
-    printf("blk %3u: ", block);
+    if (e != ESP_OK) { out("read fail (0x%x)\n", e); return; }
+    out("blk %3u: ", block);
     hexline(buf, sizeof(buf));
 }
 
 static void do_write(rc522_picc_t *p, uint8_t block, const uint8_t *data)
 {
     if (block == 0)
-        printf("warn: block 0 is the manufacturer block (UID) - real cards refuse writes; use block 1+\n");
+        out("warn: block 0 is the manufacturer block (UID) - real cards refuse writes; use block 1+\n");
     if (block % 4 == 3)
-        printf("warn: sector trailer; blocked by CONFIG_RC522_PREVENT_SECTOR_TRAILER_WRITE\n");
+        out("warn: sector trailer; blocked by CONFIG_RC522_PREVENT_SECTOR_TRAILER_WRITE\n");
 
     esp_err_t e = rc522_mifare_auth(scanner, p, block, &g_key);
-    if (e != ESP_OK) { printf("auth fail (0x%x)\n", e); return; }
+    if (e != ESP_OK) { out("auth fail (0x%x)\n", e); return; }
 
     e = rc522_mifare_write(scanner, p, block, data);
-    if (e != ESP_OK) { printf("write fail (0x%x)\n", e); return; }
+    if (e != ESP_OK) { out("write fail (0x%x)\n", e); return; }
 
     uint8_t rb[RC522_MIFARE_BLOCK_SIZE];
     if (rc522_mifare_read(scanner, p, block, rb) == ESP_OK && memcmp(rb, data, sizeof(rb)) == 0) {
-        printf("blk %3u written, verified: ", block);
+        out("blk %3u written, verified: ", block);
         hexline(data, sizeof(rb));
     }
     else {
-        printf("blk %3u write acked but verify MISMATCH\n", block);
+        out("blk %3u write acked but verify MISMATCH\n", block);
     }
 }
 
@@ -185,22 +204,22 @@ static void do_setuid(rc522_picc_t *p, const uint8_t *uid4)
     static const uint8_t mfg[8] = { 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69 };
     memcpy(b0 + 8, mfg, 8);
 
-    printf("new block 0: ");
+    out("new block 0: ");
     hexline(b0, sizeof(b0));
 
     esp_err_t e = rc522_mifare_auth(scanner, p, 0, &g_key);
-    if (e != ESP_OK) { printf("auth fail (0x%x) - sector 0 key?\n", e); return; }
+    if (e != ESP_OK) { out("auth fail (0x%x) - sector 0 key?\n", e); return; }
 
     e = rc522_mifare_write(scanner, p, 0, b0);
     if (e != ESP_OK) {
-        printf("write fail (0x%x) - not UID-writable (needs a magic/gen2 card, not genuine)\n", e);
+        out("write fail (0x%x) - not UID-writable (needs a magic/gen2 card, not genuine)\n", e);
         return;
     }
     uint8_t rb[16];
     if (rc522_mifare_read(scanner, p, 0, rb) == ESP_OK && memcmp(rb, b0, sizeof(b0)) == 0)
-        printf("UID set to %02x%02x%02x%02x (verified)\n", uid4[0], uid4[1], uid4[2], uid4[3]);
+        out("UID set to %02x%02x%02x%02x (verified)\n", uid4[0], uid4[1], uid4[2], uid4[3]);
     else
-        printf("wrote but verify mismatch - likely gen1a magic (needs backdoor) or OTP\n");
+        out("wrote but verify mismatch - likely gen1a magic (needs backdoor) or OTP\n");
 }
 
 /* Classic: auth sector, read its blocks. Do NOT deauth between sectors:
@@ -209,25 +228,25 @@ static void do_setuid(rc522_picc_t *p, const uint8_t *uid4)
 static void dump_classic(rc522_picc_t *p)
 {
     rc522_mifare_desc_t d;
-    if (rc522_mifare_get_desc(p, &d) != ESP_OK) { printf("not MIFARE Classic\n"); return; }
+    if (rc522_mifare_get_desc(p, &d) != ESP_OK) { out("not MIFARE Classic\n"); return; }
 
-    printf("%u sectors:\n", d.number_of_sectors);
+    out("%u sectors:\n", d.number_of_sectors);
     for (uint8_t s = 0; s < d.number_of_sectors; s++) {
         rc522_mifare_sector_desc_t sd;
         if (rc522_mifare_get_sector_desc(s, &sd) != ESP_OK) continue;
 
         if (rc522_mifare_auth_sector(scanner, p, &sd, &g_key) != ESP_OK) {
-            printf("-- sector %2u: auth fail (wrong key?)\n", s);
+            out("-- sector %2u: auth fail (wrong key?)\n", s);
             continue;
         }
         for (uint8_t b = 0; b < sd.number_of_blocks; b++) {
             uint8_t addr = sd.block_0_address + b, buf[RC522_MIFARE_BLOCK_SIZE];
             if (rc522_mifare_read(scanner, p, addr, buf) == ESP_OK) {
-                printf("%3u: ", addr);
+                out("%3u: ", addr);
                 hexline(buf, sizeof(buf));
             }
             else {
-                printf("%3u: read err\n", addr);
+                out("%3u: read err\n", addr);
             }
         }
     }
@@ -246,7 +265,7 @@ static void dump_pages(rc522_picc_t *p, rc522_picc_type_t type)
         for (uint8_t i = 0; i < 4; i++) {
             uint8_t pg = addr + i;
             if (pg < start || pg >= pages) continue;
-            printf("%3u: ", (unsigned)pg);
+            out("%3u: ", (unsigned)pg);
             hexline(&buf[i * 4], 4);
         }
     }
@@ -256,29 +275,29 @@ static void do_readp(rc522_picc_t *p, uint8_t page)
 {
     uint8_t buf[16];
     esp_err_t e = rc522_nxp_read(scanner, p, page, buf);
-    if (e != ESP_OK) { printf("read fail (0x%x)\n", e); return; }
+    if (e != ESP_OK) { out("read fail (0x%x)\n", e); return; }
     for (uint8_t i = 0; i < 4; i++) {
-        printf("%3u: ", (unsigned)(page + i));
+        out("%3u: ", (unsigned)(page + i));
         hexline(&buf[i * 4], 4);
     }
 }
 
 static void do_writep(rc522_picc_t *p, rc522_picc_type_t type, uint8_t page, const uint8_t *d4)
 {
-    if (page < 4) printf("warn: page <4 is UID/lock/config - writing it can brick the tag\n");
+    if (page < 4) out("warn: page <4 is UID/lock/config - writing it can brick the tag\n");
 
     rc522_picc_t p2 = *p;    /* rc522_nxp_write gates on picc->type; use the refined one */
     p2.type = type;
     esp_err_t e = rc522_nxp_write(scanner, &p2, page, d4);
-    if (e != ESP_OK) { printf("write fail (0x%x)\n", e); return; }
+    if (e != ESP_OK) { out("write fail (0x%x)\n", e); return; }
 
     uint8_t rb[16];
     if (rc522_nxp_read(scanner, p, page, rb) == ESP_OK && memcmp(rb, d4, 4) == 0) {
-        printf("page %3u written, verified: ", page);
+        out("page %3u written, verified: ", page);
         hexline(d4, 4);
     }
     else {
-        printf("page %3u write acked but verify MISMATCH\n", page);
+        out("page %3u write acked but verify MISMATCH\n", page);
     }
 }
 
@@ -294,9 +313,9 @@ static void on_picc_state_changed(void *arg, esp_event_base_t base, int32_t even
 
     rc522_picc_type_t type = refine_type(p);
 
-    printf("\ncard ");
+    out("\ncard ");
     print_uid(p);
-    printf("  %s\n", rc522_picc_type_name(type));
+    out("  %s\n", rc522_picc_type_name(type));
     fflush(stdout);
 
     cmd_t c;
@@ -305,28 +324,28 @@ static void on_picc_state_changed(void *arg, esp_event_base_t base, int32_t even
     switch (c.op) {
     case CMD_READ:
         if (is_classic(type)) do_read(p, c.block);
-        else printf("not MIFARE Classic - use readp <page>\n");
+        else out("not MIFARE Classic - use readp <page>\n");
         break;
     case CMD_WRITE:
         if (is_classic(type)) do_write(p, c.block, c.data);
-        else printf("not MIFARE Classic - use writep <page> <8hex>\n");
+        else out("not MIFARE Classic - use writep <page> <8hex>\n");
         break;
     case CMD_SETUID:
         if (is_classic(type)) do_setuid(p, c.data);
-        else printf("setuid needs a MIFARE Classic card\n");
+        else out("setuid needs a MIFARE Classic card\n");
         break;
     case CMD_DUMP:
         if (is_classic(type)) dump_classic(p);
         else if (is_nxp(type)) dump_pages(p, type);
-        else printf("unsupported card type\n");
+        else out("unsupported card type\n");
         break;
     case CMD_READP:
         if (is_nxp(type)) do_readp(p, c.block);
-        else printf("not UL/NTAG - use read <blk>\n");
+        else out("not UL/NTAG - use read <blk>\n");
         break;
     case CMD_WRITEP:
         if (is_nxp(type)) do_writep(p, type, c.block, c.data);
-        else printf("not UL/NTAG - use write <blk> <32hex>\n");
+        else out("not UL/NTAG - use write <blk> <32hex>\n");
         break;
     default: break;
     }
@@ -368,16 +387,16 @@ static void handle(char *line)
     if (!argv[0]) return;
 
     char cmd = (char)toupper((unsigned char)argv[0][0]);
-    if (cmd == 'H' || cmd == '?') { printf("%s", HELP); fflush(stdout); return; }
+    if (cmd == 'H' || cmd == '?') { out("%s", HELP); fflush(stdout); return; }
 
     if (strcmp(argv[0], "key") == 0) {
         uint8_t kb[RC522_MIFARE_KEY_SIZE];
         if (argv[1] && parse_hex(argv[1], kb, RC522_MIFARE_KEY_SIZE)) {
             memcpy(g_key.value, kb, sizeof(kb));
-            printf("key set\n");
+            out("key set\n");
         }
         else {
-            printf("usage: key <12hex>   current: ");
+            out("usage: key <12hex>   current: ");
             hexline(g_key.value, sizeof(g_key.value));
         }
         fflush(stdout);
@@ -389,52 +408,52 @@ static void handle(char *line)
         c.op = CMD_DUMP;
     }
     else if (strcmp(argv[0], "read") == 0) {
-        if (!argv[1] || !is_number(argv[1])) { printf("usage: read <blk>\n"); fflush(stdout); return; }
+        if (!argv[1] || !is_number(argv[1])) { out("usage: read <blk>\n"); fflush(stdout); return; }
         c.op = CMD_READ;
         c.block = (uint8_t)atoi(argv[1]);
     }
     else if (strcmp(argv[0], "write") == 0) {
         if (!argv[1] || !argv[2] || !is_number(argv[1])) {
-            printf("usage: write <blk> <32hex>\n"); fflush(stdout); return;
+            out("usage: write <blk> <32hex>\n"); fflush(stdout); return;
         }
         if (!parse_hex(argv[2], c.data, RC522_MIFARE_BLOCK_SIZE)) {
-            printf("data must be exactly 32 hex chars\n"); fflush(stdout); return;
+            out("data must be exactly 32 hex chars\n"); fflush(stdout); return;
         }
         c.op = CMD_WRITE;
         c.block = (uint8_t)atoi(argv[1]);
     }
     else if (strcmp(argv[0], "setuid") == 0) {
         if (!argv[1] || !parse_hex(argv[1], c.data, 4)) {
-            printf("usage: setuid <8hex>   e.g. setuid e54562f4\n"); fflush(stdout); return;
+            out("usage: setuid <8hex>   e.g. setuid e54562f4\n"); fflush(stdout); return;
         }
         c.op = CMD_SETUID;
     }
     else if (strcmp(argv[0], "readp") == 0) {
-        if (!argv[1] || !is_number(argv[1])) { printf("usage: readp <page>\n"); fflush(stdout); return; }
+        if (!argv[1] || !is_number(argv[1])) { out("usage: readp <page>\n"); fflush(stdout); return; }
         c.op = CMD_READP;
         c.block = (uint8_t)atoi(argv[1]);
     }
     else if (strcmp(argv[0], "writep") == 0) {
         if (!argv[1] || !argv[2] || !is_number(argv[1])) {
-            printf("usage: writep <page> <8hex>\n"); fflush(stdout); return;
+            out("usage: writep <page> <8hex>\n"); fflush(stdout); return;
         }
         if (!parse_hex(argv[2], c.data, RC522_NXP_PAGE_SIZE)) {
-            printf("data must be exactly 8 hex chars\n"); fflush(stdout); return;
+            out("data must be exactly 8 hex chars\n"); fflush(stdout); return;
         }
         c.op = CMD_WRITEP;
         c.block = (uint8_t)atoi(argv[1]);
     }
     else {
-        printf("? %s (H = help)\n", argv[0]);
+        out("? %s (H = help)\n", argv[0]);
         fflush(stdout);
         return;
     }
 
     if (xQueueSend(cmd_q, &c, 0) != pdTRUE) {
-        printf("a command is already pending - present the card (or remove it) first\n");
+        out("a command is already pending - present the card (or remove it) first\n");
     }
     else {
-        printf("armed; present the card\n");
+        out("armed; present the card\n");
     }
     fflush(stdout);
 }
@@ -475,8 +494,9 @@ void app_main(void)
     rc522_start(scanner);
 
     xTaskCreate(console_task, "console", 4096, NULL, 5, NULL);
+    ble_link_start(handle);
 
-    printf("\nrc522-c3 ready: SPI SCLK=%d MISO=%d MOSI=%d CS=%d RST=%d\n"
+    out("\nrc522-c3 ready: SPI SCLK=%d MISO=%d MOSI=%d CS=%d RST=%d\n"
            "key A = FFFFFFFFFFFF. Type H, tap a card to read its UID.\n",
            BUS_SCLK, BUS_MISO, BUS_MOSI, DEV_CS, DEV_RST);
     fflush(stdout);
