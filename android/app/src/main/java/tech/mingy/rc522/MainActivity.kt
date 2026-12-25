@@ -53,6 +53,7 @@ class Link(private val ctx: Context) {
     private val adapter = (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
 
     val status = mutableStateOf(if (adapter == null) "no Bluetooth LE" else "idle")
+    val ready = mutableStateOf(false)
     val log = mutableStateOf("")
     val devices = mutableStateListOf<Pair<String, String>>()   // name to address
 
@@ -65,7 +66,7 @@ class Link(private val ctx: Context) {
 
     private fun ui(block: () -> Unit) = main.post(block)
 
-    fun append(s: String) = ui { log.value = (log.value + s).takeLast(6000) }
+    fun append(s: String) = ui { log.value = (log.value + s).takeLast(100_000) }
 
     private val scanCb = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -117,7 +118,7 @@ class Link(private val ctx: Context) {
         gatt = null
         rxChr = null
         txChr = null
-        ui { status.value = "idle" }
+        ui { ready.value = false; status.value = "idle" }
     }
 
     fun close() = disconnect()
@@ -159,7 +160,7 @@ class Link(private val ctx: Context) {
                 ui { status.value = "discovering…" }
                 g.discoverServices()
             } else {
-                ui { status.value = "disconnected" }
+                ui { ready.value = false; status.value = "disconnected" }
                 g.close()
                 if (gatt === g) { gatt = null; rxChr = null; txChr = null }
             }
@@ -188,7 +189,16 @@ class Link(private val ctx: Context) {
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, st: Int) {
-            ui { status.value = if (st == BluetoothGatt.GATT_SUCCESS) "ready" else "notify enable failed ($st)" }
+            ui {
+                ready.value = st == BluetoothGatt.GATT_SUCCESS
+                status.value = if (st == BluetoothGatt.GATT_SUCCESS) "ready" else "notify enable failed ($st)"
+            }
+            // bigger ATT MTU = a dump line per notification instead of 12
+            if (st == BluetoothGatt.GATT_SUCCESS) g.requestMtu(247)
+        }
+
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, st: Int) {
+            if (st == BluetoothGatt.GATT_SUCCESS) ui { status.value = "ready · ${mtu}B mtu" }
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
@@ -252,7 +262,7 @@ fun App() {
             OutlinedButton(onClick = { link.disconnect() }) { Text("Disconnect") }
         }
 
-        if (link.devices.isNotEmpty() && link.status.value != "ready") {
+        if (link.devices.isNotEmpty() && !link.ready.value) {
             link.devices.forEach { (name, addr) ->
                 TextButton(onClick = { link.connect(addr) }) { Text("$name  $addr") }
             }

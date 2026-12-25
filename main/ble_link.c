@@ -168,19 +168,24 @@ void ble_link_emit(const char *s, size_t n)
     if (!tx_subscribed || conn_handle == BLE_HS_CONN_HANDLE_NONE || n == 0) return;
 
     xSemaphoreTake(tx_mu, portMAX_DELAY);
-    size_t chunk = ble_att_mtu(conn_handle) - 3;   /* default MTU 23 -> 20 */
+    size_t chunk = ble_att_mtu(conn_handle) - 3;   /* MTU 23 -> 20, 247 -> 244 */
     if (chunk < 20) chunk = 20;
 
     for (size_t off = 0; off < n; off += chunk) {
         size_t len = n - off < chunk ? n - off : chunk;
         int rc = BLE_HS_ENOMEM;
-        /* mbufs are finite: wait for the peer to drain them, give up after ~0.5 s */
-        for (int tries = 0; rc == BLE_HS_ENOMEM && tries < 100; tries++) {
+        /* The mbuf pool is the flow control: wait for the radio to drain it
+         * rather than dropping text. Only give up if the link dies or the peer
+         * stops acknowledging for 3 s (nobody is reading notifications). */
+        for (int waited = 0; rc == BLE_HS_ENOMEM; waited += 2) {
+            if (!tx_subscribed || conn_handle == BLE_HS_CONN_HANDLE_NONE) break;
+            if (waited > 3000) { printf("ble: tx stalled, %u bytes lost\n", (unsigned)(n - off)); break; }
             struct os_mbuf *om = ble_hs_mbuf_from_flat(s + off, len);
             rc = om ? ble_gatts_notify_custom(conn_handle, tx_val_handle, om) : BLE_HS_ENOMEM;
-            if (rc == BLE_HS_ENOMEM) vTaskDelay(pdMS_TO_TICKS(5));
+            if (rc == BLE_HS_ENOMEM) vTaskDelay(pdMS_TO_TICKS(2));
         }
-        if (rc) { printf("ble: tx dropped rc=%d\n", rc); break; }
+        if (rc == BLE_HS_ENOMEM) break;
+        if (rc) { printf("ble: tx failed rc=%d\n", rc); break; }
     }
     xSemaphoreGive(tx_mu);
 }
